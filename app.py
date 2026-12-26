@@ -1,6 +1,9 @@
 """Streamlit interface. Run with: streamlit run app.py"""
 import hashlib
 import json
+import logging
+import uuid
+from contextlib import nullcontext
 from pathlib import Path
 
 import pandas as pd
@@ -8,15 +11,27 @@ import streamlit as st
 from PIL import Image, ImageDraw
 
 from docintel import config
-from docintel.extract import SCHEMAS, custom_schema, extract, quick_facts
+from docintel.extract import SCHEMAS, custom_schema, extract, guess_type, quick_facts
 from docintel.ingest import IMAGE_TYPES, IngestError, load
 from docintel.llm import Embedder, ask, chat_model
-from docintel.limits import (DAILY, LimitReached, hide_keys_in_logs, redact, session_left,
-                             spend_daily, spend_request)
+from docintel.limits import DAILY, LimitReached, hide_keys_in_logs, redact, request, visitor_id
 from docintel.models import Line, Page
 from docintel.retrieval import Index, chunk_documents
 
 SAMPLES = Path(__file__).parent / "samples"
+OWN_FIELDS = "My own fields"
+SAMPLE_QUESTIONS = ["Why did sales fall in the third quarter?", "How long are frames covered?",
+                    "What is the total due on the invoice?"]
+QUESTIONS = {
+    "Invoice": ["What is the total due?", "When is payment due?", "What was bought?"],
+    "Resume": ["What are this person's main skills?", "Summarise their experience.",
+               "What did they study?"],
+    "Research paper": ["What problem does this paper solve?", "What are the main results?",
+                       "What are the limitations?"],
+    None: ["What is this document about?", "What are the key points?",
+           "Which dates and amounts are mentioned?"],
+}
+log = logging.getLogger("docintel")
 
 st.set_page_config(page_title="Document Intelligence", page_icon="📄", layout="wide")
 hide_keys_in_logs()
@@ -26,6 +41,8 @@ state.setdefault("docs", {})  # file hash -> Document
 state.setdefault("chat", [])  # list of dicts: question, answer or passages
 state.setdefault("fields", {})  # (file hash, type) -> (fields, warnings)
 state.setdefault("bad_files", {})  # file hash -> message
+state.setdefault("types", {})  # file hash -> guessed type or None
+state.setdefault("session_id", uuid.uuid4().hex)
 
 
 def highlight(page: Page, lines: list[Line]) -> Image.Image:
@@ -55,10 +72,13 @@ def display(value) -> str:
 
 def friendly(error: Exception, key: str) -> str:
     text = redact(str(error), key)
-    if "429" in text or "RESOURCE_EXHAUSTED" in text:
-        return "Gemini's usage limit was reached. Wait a minute and try again."
+    log.warning("Gemini request failed: %s: %s", type(error).__name__, text)  # for the owner
+    if any(x in text for x in ("429", "RESOURCE_EXHAUSTED", "503", "UNAVAILABLE")):
+        busy = "Gemini is busy or its usage limit was reached. Wait a minute and try again."
+        return busy + (" This did not use up a request." if shared_key(key) else "")
     if shared_key(key):  # visitors cannot fix the owner's setup, so skip the details
-        return "The demo could not reach Gemini. Try again later, or add your own API key."
+        return ("The demo could not reach Gemini. This did not use up a request. "
+                "Try again later, or add your own API key.")
     if "API key" in text or "API_KEY" in text or "401" in text or "403" in text:
         return "Gemini rejected the API key. Check that it was copied in full."
     if "404" in text or "NOT_FOUND" in text:
@@ -72,12 +92,19 @@ def shared_key(key: str) -> bool:
     return DEMO and bool(key) and key == config.api_key()
 
 
+def counted(key: str, visitor: str = ""):
+    """Count a request if the limits apply to this key."""
+    return request(visitor) if shared_key(key) else nullcontext()
+
+
 def show_requests_left() -> None:
     """Fill the placeholder in the sidebar. Called again after each request."""
     if shared_key(key):
-        today = DAILY.left(config.daily_limit())
-        requests_left.info(f"Requests left: {min(session_left(state), today)} for you, "
-                           f"{today} today for all visitors.")
+        limit = config.visitor_limit()
+        left = min(DAILY.visitor_left(limit, visitor), DAILY.left(config.daily_limit()))
+        with requests_left.container():
+            st.markdown(f"**{left} of {limit}** free requests left today")
+            st.progress(left / limit if limit else 0.0)
 
 
 def add_file(name: str, data: bytes, force_ocr: bool) -> None:
@@ -96,9 +123,11 @@ def add_file(name: str, data: bytes, force_ocr: bool) -> None:
 
 
 def build_index(docs: dict, key: str) -> Index:
-    if shared_key(key):
-        spend_daily()
-    return Index(chunk_documents(list(docs.values())), Embedder(key) if key else None)
+    chunks = chunk_documents(list(docs.values()))
+    if not key:
+        return Index(chunks)
+    with counted(key):
+        return Index(chunks, Embedder(key))
 
 
 @st.cache_resource(show_spinner=False, max_entries=2)
@@ -132,76 +161,112 @@ if not config.setup_tesseract():
     st.error("Tesseract is not installed, so scanned pages cannot be read. "
              "See the setup steps in the README, then restart the app.")
 
+visitor = visitor_id(st.context.headers, st.context.ip_address, state.session_id)
 with st.sidebar:
-    st.header("Documents")
+    st.header("Your documents")
     uploads = st.file_uploader(
-        "PDFs, scans or photos", accept_multiple_files=True,
+        "Add PDFs, scans or photos", accept_multiple_files=True,
         type=["pdf"] + [x.lstrip(".") for x in IMAGE_TYPES])
     if DEMO:
-        st.caption(f"Demo limits: {config.DEMO_MAX_FILES} files at a time, "
-                   f"{config.DEMO_MAX_PAGES} pages per file.")
+        st.caption(f"Up to {config.DEMO_MAX_FILES} files at a time, "
+                   f"{config.DEMO_MAX_PAGES} pages each.")
         if len(uploads or []) > config.DEMO_MAX_FILES:
             st.warning(f"Only the first {config.DEMO_MAX_FILES} files are used.")
             uploads = uploads[:config.DEMO_MAX_FILES]
-    use_samples = st.toggle("Use the sample files", value=DEMO)
-    force_ocr = st.toggle("Read every page with OCR", value=False,
-                          help="Turn this on if a PDF's text comes out garbled.")
-    state.wanted = []
-    for upload in uploads or []:
-        add_file(upload.name, upload.getvalue(), force_ocr)
-    if use_samples:
-        for path in sorted(SAMPLES.glob("*.pdf")):
-            add_file(path.name, path.read_bytes(), force_ocr)
-    for file_key in state.wanted:
-        if file_key in state.bad_files:
-            st.error(state.bad_files[file_key])
+    use_samples = st.toggle("Use the sample files", value=DEMO,
+                            help="A made-up annual report and a tilted scan of an invoice.")
+    file_messages = st.container()
 
-    st.header("Gemini")
     key = config.api_key()
-    if DEMO:
+    if DEMO and key:
         requests_left = st.empty()
-        own_key = st.text_input("Your own API key (optional)", type="password",
-                                help="Removes the request limits. Free from aistudio.google.com. "
-                                     "Kept only in this session.").strip()
+        with st.expander("Use your own API key", icon=":material/key:"):
+            own_key = st.text_input("Gemini API key", type="password",
+                                    help="Kept only in this session.").strip()
+            st.caption("Removes the request limit. Get a free key at "
+                       "[aistudio.google.com](https://aistudio.google.com).")
         key = own_key or key
         if own_key:
-            st.caption(f"Using your own key with {config.CHAT_MODEL}. No request limits.")
+            st.caption("Using your own key. No request limit.")
         show_requests_left()
-    elif key:
-        st.caption(f"Using the key from your .env file with {config.CHAT_MODEL}.")
-    else:
-        key = st.text_input("API key", type="password",
+    elif not key:
+        key = st.text_input("Gemini API key", type="password",
                             help="Free from aistudio.google.com. Kept only in this session.").strip()
         if not key:
             st.caption("Without a key you can still read, search and view documents. "
                        "Answers and field extraction need one.")
-    use_images = st.toggle("Let Gemini look at the pages", value=True,
-                           help="Sends page images as well as text, so charts can be read.")
-    st.caption("With a key, text and page images are sent to Google. "
-               "Avoid private documents on the free tier.")
+
+    with st.expander("Advanced options", icon=":material/tune:"):
+        force_ocr = st.toggle("Read every page with OCR", value=False,
+                              help="Turn this on if a PDF's text comes out garbled.")
+        use_images = st.toggle("Let Gemini look at the pages", value=True,
+                               help="Sends page images as well as text, so charts can be read.")
+        st.caption(f"Model: {config.CHAT_MODEL}")
+    st.caption(":material/lock: Text and page images are sent to Google when Gemini is used. "
+               "Avoid private documents.")
+
+    state.wanted = []
+    with file_messages:
+        for upload in uploads or []:
+            add_file(upload.name, upload.getvalue(), force_ocr)
+        if use_samples:
+            for path in sorted(SAMPLES.glob("*.pdf")):
+                add_file(path.name, path.read_bytes(), force_ocr)
+        for file_key in state.wanted:
+            if file_key in state.bad_files:
+                st.error(state.bad_files[file_key])
 
 docs = {k: state.docs[k] for k in dict.fromkeys(state.wanted) if k in state.docs}
 state.docs = dict(docs)  # forget files that were removed
 
 st.title("Document Intelligence")
+st.markdown("Ask questions about PDFs, scans and photos. "
+            "Every answer shows the page it came from, so you can check it.")
+intro = st.empty()
+
+
+def show_intro() -> None:
+    steps = [
+        (":material/upload_file:", "Add a document", "Use the panel on the left, or the samples."),
+        (":material/chat:", "Ask a question", "Type your own, or click a suggestion."),
+        (":material/fact_check:", "Check the source", "See the exact line highlighted on the page."),
+    ]
+    with intro.container():
+        for number, (column, (icon, title, text)) in enumerate(zip(st.columns(3), steps), 1):
+            with column.container(border=True, height="stretch"):
+                st.markdown(f"{icon} **{number}. {title}**")
+                st.caption(text)
+
+
 if not docs:
-    st.write("Add a PDF, scan or photo on the left to ask questions about it and pull out its "
-             "details. To try it first, turn on **Use the sample files**.")
+    show_intro()
+    st.info("Add a file on the left to begin. Nothing to hand? Turn on **Use the sample files**.",
+            icon=":material/arrow_back:")
     st.stop()
 
-index = get_index(docs, key, only_samples=use_samples and not uploads)
+for k, d in docs.items():
+    if k not in state.types:
+        state.types[k] = guess_type(d)
+only_samples = use_samples and not uploads
+st.markdown(" ".join(
+    f":gray-badge[:material/description: {d.name.replace('[', '(').replace(']', ')')} · "
+    f"{len(d.pages)} page{'s' if len(d.pages) > 1 else ''}]" for d in docs.values()))
+
+index = get_index(docs, key, only_samples)
 show_requests_left()
 if state.index_warning:
     st.warning(state.index_warning)
 pages = {(d.name, p.number): p for d in docs.values() for p in d.pages}
-ask_tab, extract_tab, pages_tab = st.tabs(["Ask", "Extract fields", "Pages"])
+ask_tab, extract_tab, pages_tab = st.tabs([
+    ":material/chat: Ask a question", ":material/table_view: Pull out details",
+    ":material/visibility: View pages"])
 
 
 # ---------- Ask ----------
-def show_turn(turn: dict) -> None:
-    with st.chat_message("user"):
+def show_turn(turn: dict, newest: bool) -> None:
+    with st.chat_message("user", avatar=":material/person:"):
         st.write(turn["question"])
-    with st.chat_message("assistant"):
+    with st.chat_message("assistant", avatar=":material/description:"):
         if "passages" in turn:
             st.write("These passages match best:" if turn["passages"]
                      else "No passage contains those words.")
@@ -211,10 +276,12 @@ def show_turn(turn: dict) -> None:
             return
         answer = turn["answer"]
         st.markdown(answer.text)
-        for citation in answer.citations:
+        for number, citation in enumerate(answer.citations):
+            quote = citation.quote if len(citation.quote) <= 90 else citation.quote[:90] + "…"
             page = pages.get((citation.chunk.doc, citation.chunk.page))
             with st.expander(f"{'✅' if citation.verified else '⚠️'} {citation.chunk.doc}, "
-                             f"page {citation.chunk.page}: “{citation.quote[:90]}”"):
+                             f"page {citation.chunk.page}: “{quote}”",
+                             expanded=newest and number == 0):
                 if not citation.verified:
                     st.caption("This quote is not in the page's text. It may have been read from "
                                "the page image, so check it yourself.")
@@ -223,79 +290,105 @@ def show_turn(turn: dict) -> None:
 
 
 with ask_tab:
-    question = st.chat_input("Ask about your documents")
+    # A clicked suggestion is stored by its button and handled here like a typed question.
+    question = st.chat_input("Ask about your documents") or state.pop("suggested", None)
     if question:
         turn = {"question": question}
         if key:
             with st.spinner("Reading the relevant pages"):
                 try:
-                    if shared_key(key):
-                        spend_request(state)
-                        show_requests_left()
                     history = [(t["question"], t["answer"].text)
                                for t in state.chat if "answer" in t]
-                    turn["answer"] = ask(question, index, list(docs.values()), chat_model(key),
-                                         history, use_images)
+                    with counted(key, visitor):
+                        turn["answer"] = ask(question, index, list(docs.values()),
+                                             chat_model(key), history, use_images)
                 except LimitReached as e:
                     st.warning(str(e))
                 except Exception as e:
                     st.error(friendly(e, key))
+            show_requests_left()
         else:
             turn["passages"] = index.search(question, k=3)
         if len(turn) > 1:
             state.chat.append(turn)
-    for turn in reversed(state.chat):  # newest first, next to the question box
-        show_turn(turn)
+    if not state.chat:
+        show_intro()
+        st.caption("Not sure what to ask? Try one of these:")
+        ideas = SAMPLE_QUESTIONS if only_samples else QUESTIONS[state.types[next(iter(docs))]]
+        for column, idea in zip(st.columns(len(ideas)), ideas):
+            column.button(idea, width="stretch",
+                          on_click=lambda text=idea: state.update(suggested=text))
+    for position, turn in enumerate(reversed(state.chat)):  # newest first, next to the input
+        show_turn(turn, newest=position == 0)
 
 # ---------- Extract ----------
 with extract_tab:
+    st.caption("Turn a document into a neat table that you can download.")
     left, right = st.columns(2)
     doc_key = left.selectbox("Document", list(docs), format_func=lambda k: docs[k].name)
-    kind = right.selectbox("Type", [*SCHEMAS, "My own fields"])
+    guess = state.types[doc_key]
+    kinds = [*SCHEMAS, OWN_FIELDS]
+    kind = right.selectbox("Type", kinds, index=kinds.index(guess) if guess else None,
+                           placeholder="Choose a type", key=f"type_{doc_key}")
+    if guess and kind == guess:
+        st.caption(f":material/auto_awesome: This looks like a document of type "
+                   f"**{guess.lower()}**. Change it above if that is wrong.")
+    elif guess and kind in SCHEMAS:
+        st.warning(f"This looks more like type **{guess.lower()}** than **{kind.lower()}**, "
+                   "so many fields may come back empty.")
+    elif not guess and kind is None:
+        st.caption(f"The type is not clear from the text. Choose one, or pick **{OWN_FIELDS}** "
+                   "to name what you need.")
     wanted_fields = ""
-    if kind == "My own fields":
+    if kind == OWN_FIELDS:
         wanted_fields = st.text_input("Fields to find, separated by commas",
                                       placeholder="policy number, expiry date, insured amount")
     slot = (doc_key, kind, wanted_fields)
-    if st.button("Extract fields", type="primary", disabled=not key,
+    if st.button("Extract fields", type="primary", disabled=not key or not kind,
                  help=None if key else "Add a Gemini API key on the left first."):
         with st.spinner("Extracting"):
             try:
                 schema = SCHEMAS.get(kind) or custom_schema(wanted_fields)
-                if shared_key(key):
-                    spend_request(state)
-                    show_requests_left()
-                state.fields[slot] = extract(docs[doc_key], schema, chat_model(key))
+                with counted(key, visitor):
+                    state.fields[slot] = extract(docs[doc_key], schema, chat_model(key))
             except LimitReached as e:
                 st.warning(str(e))
             except ValueError as e:
                 st.error(redact(str(e), key))
             except Exception as e:
                 st.error(friendly(e, key))
+        show_requests_left()
 
     if slot in state.fields:
         fields, warnings = state.fields[slot]
         for warning in warnings:
             st.warning(warning)
-        simple = {k.replace("_", " ").capitalize(): display(v)
-                  for k, v in fields.items() if not isinstance(v, list)}
+        labels = {k: k.replace("_", " ").capitalize() for k in fields}
+        simple = {labels[k]: display(v) for k, v in fields.items()
+                  if v is not None and not isinstance(v, list)}
         if simple:
             st.table(pd.DataFrame(simple.items(), columns=["Field", "Value"]).set_index("Field"))
         for name, value in fields.items():
             if isinstance(value, list) and value:
-                st.subheader(name.replace("_", " ").capitalize())
+                st.subheader(labels[name])
                 if isinstance(value[0], dict):
-                    st.dataframe(pd.DataFrame(value), hide_index=True)
+                    table = pd.DataFrame(value).dropna(axis="columns", how="all")
+                    table.columns = [c.replace("_", " ").capitalize() for c in table.columns]
+                    st.dataframe(table, hide_index=True)
                 else:
                     st.markdown("\n".join(f"- {x}" for x in value))
-        st.download_button("Download JSON", json.dumps(fields, indent=2, ensure_ascii=False),
-                           f"{Path(docs[doc_key].name).stem}_fields.json", "application/json")
+        missing = [labels[k] for k, v in fields.items() if v is None or v == []]
+        if missing:
+            st.caption(f"Not found in the document: {', '.join(missing)}.")
+        st.download_button("Download as JSON", json.dumps(fields, indent=2, ensure_ascii=False),
+                           f"{Path(docs[doc_key].name).stem}_fields.json", "application/json",
+                           icon=":material/download:")
 
     facts = {k: v for k, v in quick_facts(docs[doc_key]).items() if v}
     if facts:
-        st.subheader("Found by pattern matching")
-        st.table(pd.DataFrame([(k, ", ".join(v)) for k, v in facts.items()],
-                              columns=["Field", "Value"]).set_index("Field"))
+        with st.expander("Emails, dates and amounts spotted in the text (no AI used)"):
+            st.table(pd.DataFrame([(k, ", ".join(v)) for k, v in facts.items()],
+                                  columns=["Field", "Value"]).set_index("Field"))
 
 # ---------- Pages ----------
 with pages_tab:

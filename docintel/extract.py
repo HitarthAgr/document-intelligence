@@ -131,6 +131,42 @@ def check_invoice(inv: Invoice) -> list[str]:
     return problems
 
 
+# Signs of each document type. Headings must be alone on their line.
+CLUES = {
+    "Invoice": [
+        r"\binvoice\b", r"\b(?:invoice|bill) (?:no|number|date|#)", r"\bbill(?:ed)? to\b",
+        r"\bdue date\b|\bpayment (?:is due|terms)\b", r"\bsub-?total\b",
+        r"\b(?:total|amount|balance) due\b|\bgrand total\b", r"\bunit price\b|\bqty\b",
+        r"\b(?:gst|vat|sales tax)\b",
+    ],
+    "Resume": [
+        r"^\W*(?:resume|curriculum vitae|cv)\W*$",
+        r"^\W*(?:education|academic (?:background|details|qualifications))\W*$",
+        r"^\W*(?:(?:work|professional|relevant) )?(?:experience|employment|internships?)\W*$",
+        r"^\W*(?:(?:technical|key|core) )?skills\b.{0,20}$",
+        r"^\W*(?:(?:personal|academic|key) )?projects\W*$",
+        r"^\W*(?:certifications?|achievements|awards|languages|hobbies|interests)\b.{0,25}$",
+        r"^\W*(?:(?:career|professional) )?(?:objective|summary|profile)\W*$",
+        r"\blinkedin\b|\bgithub\b", r"\bc?gpa\b|\bb\.? ?tech\b|\bbachelor|\bb\.?sc\b",
+    ],
+    "Research paper": [
+        r"^\W*abstract\b", r"^[\W\dIVX]*introduction\W*$", r"^[\W\dIVX]*related work\W*$",
+        r"^[\W\dIVX]*(?:methods?|methodology|experiments|results)\b.{0,20}$",
+        r"^[\W\dIVX]*(?:references|bibliography)\W*$", r"\bet al\b", r"\bdoi\b|\barxiv\b",
+        r"\bwe (?:propose|present|introduce)\b|\bthis paper\b", r"\[\d+(?:, ?\d+)*\]",
+    ],
+}
+
+
+def guess_type(doc: Document) -> Optional[str]:
+    """Name the document type from its wording, or None if that is not clear."""
+    text = doc.text
+    scores = {kind: sum(bool(re.search(c, text, re.IGNORECASE | re.MULTILINE)) for c in clues)
+              for kind, clues in CLUES.items()}
+    best, second = sorted(scores, key=scores.get, reverse=True)[:2]
+    return best if scores[best] >= 3 and scores[best] > scores[second] else None
+
+
 PATTERNS = {
     "Emails": r"[\w.+-]+@[\w-]+\.[\w.-]*\w",
     "Phone numbers": r"(?<![\w.])\+?\d{1,3}[ -]\d{10}\b|(?<![\w.])\d{5} ?\d{5}(?!\d)",

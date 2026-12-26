@@ -8,7 +8,8 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-CHAT_MODEL = os.getenv("CHAT_MODEL", "gemini-3.8-flash")
+CHAT_MODEL = os.getenv("CHAT_MODEL", "gemini-3.5-flash-lite")
+BACKUP_MODEL = os.getenv("BACKUP_MODEL", "gemini-3.6-flash")  # used if the first one fails
 EMBED_MODEL = os.getenv("EMBED_MODEL", "gemini-embedding-001")
 OCR_LANG = os.getenv("OCR_LANG", "eng")  # e.g. "eng+hin" if that language is installed
 OCR_DPI = 300
@@ -39,8 +40,8 @@ def _limit(name: str, default: int) -> int:
         return default
 
 
-def session_limit() -> int:
-    return _limit("DEMO_SESSION_LIMIT", 10)
+def visitor_limit() -> int:
+    return _limit("DEMO_VISITOR_LIMIT", 10)
 
 
 def daily_limit() -> int:

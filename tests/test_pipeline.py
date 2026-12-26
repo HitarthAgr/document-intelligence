@@ -5,9 +5,11 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from docintel.extract import Invoice, LineItem, check_invoice, custom_schema, extract, quick_facts
+from docintel.extract import (Invoice, LineItem, check_invoice, custom_schema, extract, guess_type,
+                              quick_facts)
 from docintel.ingest import IngestError, load
-from docintel.llm import Evidence, Reply, ask, check_quote
+from docintel.llm import ChatWithBackup, Evidence, Reply, ask, check_quote
+from docintel.models import Document, Line, Page
 from docintel.preprocess import estimate_skew, rotate
 from docintel.retrieval import Index, chunk_documents
 
@@ -143,3 +145,55 @@ def test_custom_fields(scan):
 
 def test_quick_facts(scan):
     assert quick_facts(scan)["Dates"] == ["18/11/2025", "18/12/2025"]
+
+
+RESUME = """Asha Rao
+asha@example.com | github.com/asharao
+Education
+B.Tech in Computer Science, CGPA 8.7
+Experience
+Intern, Example Corp: automated invoice processing and GST reports
+Projects
+Invoice reader with OCR
+Skills: Python, SQL"""
+PAPER = """Reading Tables from Scans
+Abstract
+In this paper we propose a new method [1].
+1. Introduction
+Smith et al. showed that scans are hard [2, 3].
+References"""
+
+
+@pytest.mark.parametrize("text, expected", [
+    (RESUME, "Resume"), (PAPER, "Research paper"),
+    ("Dear Sir, thank you for the invoice.", None), ("", None),
+])
+def test_guess_type(text, expected):
+    lines = [Line(x, (0, 0, 1, 1)) for x in text.split("\n")]
+    assert guess_type(Document("x", [Page(1, lines, "ocr", None)])) == expected
+
+
+def test_guess_type_of_samples(report, scan):
+    assert guess_type(scan) == "Invoice"
+    assert guess_type(report) is None
+
+
+def test_backup_model_is_used_when_the_first_fails():
+    from langchain_core.runnables import RunnableLambda
+
+    class Model:
+        def __init__(self, run):
+            self.run = run
+
+        def with_structured_output(self, schema):
+            return RunnableLambda(self.run)
+
+    def busy(messages):
+        raise RuntimeError("503 UNAVAILABLE")
+
+    def answer(messages):
+        return "answer"
+
+    assert ChatWithBackup([Model(busy), Model(answer)]).with_structured_output(None).invoke("x") == "answer"
+    with pytest.raises(RuntimeError, match="503"):
+        ChatWithBackup([Model(busy), Model(busy)]).with_structured_output(None).invoke("x")

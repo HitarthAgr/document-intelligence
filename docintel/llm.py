@@ -13,9 +13,23 @@ from .retrieval import Index, tokenize
 MAX_PAGE_IMAGES = 2
 
 
-def chat_model(key: str):
+class ChatWithBackup:
+    """Tries each model in turn, because a popular model is sometimes overloaded."""
+
+    def __init__(self, models: list):
+        self.models = models
+
+    def with_structured_output(self, schema):
+        first, *others = [m.with_structured_output(schema) for m in self.models]
+        return first.with_fallbacks(others) if others else first
+
+
+def chat_model(key: str) -> ChatWithBackup:
     from langchain_google_genai import ChatGoogleGenerativeAI
-    return ChatGoogleGenerativeAI(model=config.CHAT_MODEL, api_key=key, max_retries=2, timeout=90)
+    names = dict.fromkeys(n for n in (config.CHAT_MODEL, config.BACKUP_MODEL) if n)
+    return ChatWithBackup([
+        ChatGoogleGenerativeAI(model=name, api_key=key, max_retries=1, timeout=45)
+        for name in names])
 
 
 class Embedder:

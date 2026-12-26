@@ -1,9 +1,15 @@
 """Request limits for the public demo, and keeping API keys out of messages and logs."""
+import hashlib
+import hmac
+import ipaddress
 import logging
 import re
+import secrets
 import threading
+from collections import Counter
+from contextlib import contextmanager
 from datetime import date, datetime, timezone
-from typing import Callable, MutableMapping
+from typing import Callable, Iterator, Mapping, Optional
 
 from . import config
 
@@ -19,7 +25,7 @@ def _today() -> date:
 
 
 class DailyCounter:
-    """Counts requests from all visitors. Starts again at midnight UTC.
+    """Counts requests, in total and per visitor. Starts again at midnight UTC.
 
     It lives in memory, so it also starts again when the app restarts.
     """
@@ -29,51 +35,89 @@ class DailyCounter:
         self._today = today
         self._day = today()
         self._used = 0
+        self._visitors: Counter = Counter()
 
     def _roll_over(self) -> None:  # call with the lock held
         if self._today() != self._day:
             self._day, self._used = self._today(), 0
+            self._visitors.clear()
 
-    def take(self, limit: int) -> bool:
-        """Use up one request. Checking and counting happen in one step."""
+    def take(self, limit: int, visitor: str = "", visitor_limit: int = 0) -> str:
+        """Use up one request. Checking and counting happen in one step.
+
+        Returns the limit that was hit ("visitor" or "daily"), or "" if none was.
+        Without a visitor, only the daily limit applies.
+        """
         with self._lock:
             self._roll_over()
+            if visitor and self._visitors[visitor] >= visitor_limit:
+                return "visitor"
             if self._used >= limit:
-                return False
+                return "daily"
             self._used += 1
-            return True
+            if visitor:
+                self._visitors[visitor] += 1
+            return ""
+
+    def give_back(self, visitor: str = "") -> None:
+        with self._lock:
+            self._roll_over()
+            self._used = max(self._used - 1, 0)
+            if self._visitors[visitor]:
+                self._visitors[visitor] -= 1
 
     def left(self, limit: int) -> int:
         with self._lock:
             self._roll_over()
             return max(limit - self._used, 0)
 
-    def reset(self) -> None:
+    def visitor_left(self, limit: int, visitor: str) -> int:
         with self._lock:
-            self._used = 0
+            self._roll_over()
+            return max(limit - self._visitors[visitor], 0)
 
 
 DAILY = DailyCounter()  # one per server process, shared by every session
+_SALT = secrets.token_bytes(16)  # new on every start, so the codes cannot be traced back
 
 
-def session_left(state: MutableMapping) -> int:
-    return max(config.session_limit() - state.get("requests_used", 0), 0)
+def visitor_id(headers: Mapping[str, str], address: Optional[str], session: str) -> str:
+    """A code that stays the same when the page is reloaded.
+
+    It is a salted hash of the IP address, so the address itself is not stored.
+    Hosts put the visitor's address first in X-Forwarded-For. If no public address
+    is known, the session is used: sharing one count between strangers is worse.
+    """
+    source = "session:" + session
+    if (headers.get("Host") or "").rsplit(":", 1)[0] in ("localhost", "127.0.0.1"):
+        source = "this computer"
+    for value in [address or "", *(headers.get("X-Forwarded-For") or "").split(",")[::-1]]:
+        try:
+            if ipaddress.ip_address(value.strip()).is_global:
+                source = value.strip()
+        except ValueError:
+            pass
+    return hmac.new(_SALT, source.encode(), hashlib.sha256).hexdigest()
 
 
-def spend_request(state: MutableMapping) -> None:
-    """Count one question or field extraction, or raise LimitReached."""
-    if not session_left(state):
-        raise LimitReached("You have used all your demo requests for this session. "
+@contextmanager
+def request(visitor: str = "") -> Iterator[None]:
+    """Count one request while the block runs, and give it back if the block fails.
+
+    Pass no visitor to count toward the daily limit only.
+    """
+    hit = DAILY.take(config.daily_limit(), visitor, config.visitor_limit())
+    if hit == "visitor":
+        raise LimitReached("You have used all your demo requests for today. "
                            "Add your own Gemini API key on the left to continue.")
-    spend_daily()
-    state["requests_used"] = state.get("requests_used", 0) + 1
-
-
-def spend_daily() -> None:
-    """Count one request against the daily limit only, or raise LimitReached."""
-    if not DAILY.take(config.daily_limit()):
+    if hit:
         raise LimitReached("The demo has reached its daily limit. Come back tomorrow, or add "
                            "your own Gemini API key on the left.")
+    try:
+        yield
+    except Exception:
+        DAILY.give_back(visitor)
+        raise
 
 
 def redact(text: str, *keys: str) -> str:

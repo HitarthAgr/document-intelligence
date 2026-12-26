@@ -10,7 +10,7 @@ Ask questions about PDFs, scans and photos, and pull their details out as struct
 - **Finds tables**, including on scanned pages.
 - **Answers questions** with Gemini, using both the text and the page images, so it can read charts too.
 - **Checks its own quotes.** Each quote the model gives is looked up in the source text. Quotes that are not there are marked with a warning.
-- **Extracts fields** from invoices, resumes and research papers, or any fields you name, and exports JSON. Invoice sums are recalculated to catch misread digits.
+- **Extracts fields** from invoices, resumes and research papers, or any fields you name, and exports JSON. The document type is suggested from its wording. Invoice sums are recalculated to catch misread digits.
 
 ## Set up
 
@@ -58,16 +58,20 @@ On other hosts, set the same names as environment variables.
 | Setting | Default | Meaning |
 |---|---|---|
 | `DEMO_MODE` | off | Turns on everything in this section |
-| `DEMO_SESSION_LIMIT` | 10 | Questions and field extractions in one visitor's session |
+| `DEMO_VISITOR_LIMIT` | 10 | Questions and field extractions per visitor per day |
 | `DEMO_DAILY_LIMIT` | 100 | Requests per day from all visitors together |
+| `CHAT_MODEL` | `gemini-3.5-flash-lite` | The model that answers |
+| `BACKUP_MODEL` | `gemini-3.6-flash` | Used when the first model fails, for example because it is busy |
 
 In demo mode:
 
 - Uploads are limited to 3 files at a time and 25 pages per file, and the sample files are on by default.
 - Visitors can type in their own key, which removes the request limits but not the upload limits.
 - Building a search index counts once toward the daily limit. The index of the sample files is shared, so opening the demo does not use up the day's requests.
-- A request counts even if Gemini returns an error. One request can make more than one API call: a question searches first, then answers, and a large index is built in batches.
-- Reloading the page starts a new session, so the daily limit is the real protection. It is kept in memory: it starts again at midnight UTC, and also when the app restarts. Set a quota or budget for the key in Google's console as well.
+- If Gemini returns an error, the request is given back. The real reason is written to the app's log with keys removed. One request can make more than one API call: a question searches first, then answers, and a large index is built in batches.
+- Visitors are recognised by a scrambled (salted hash) form of their IP address, so reloading the page does not reset their count. People on the same network share one count, and a VPN gets around it, so the daily limit is the real protection. If the host does not pass on the address, the count is per session instead.
+- Counts are kept in memory. They start again at midnight UTC, and also when the app restarts.
+- Google also limits each key, and the free tier can be lower than 100 requests a day. See your limits in AI Studio. Set a quota or budget for the key in Google's console as well.
 
 ## How it works
 
