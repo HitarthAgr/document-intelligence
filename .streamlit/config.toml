@@ -1,0 +1,9 @@
+[theme]
+primaryColor = "#1f6f78"
+baseRadius = "small"
+
+[server]
+maxUploadSize = 50
+
+[browser]
+gatherUsageStats = false
